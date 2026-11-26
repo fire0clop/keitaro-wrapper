@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Потоки · Keitaro wrapper</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <span class="brand">Keitaro wrapper</span>
+  <a href="/">Кампании</a>
+  <a href="/docs">API</a>
+</header>
+<main>
+  <div class="muted" style="margin-bottom:8px"><a href="/">Кампании</a> / <span id="crumb">…</span></div>
+  <h1 id="title">Загрузка…</h1>
+  <div class="toolbar">
+    <button id="fetch">⟳ Fetch streams from KT</button>
+    <a class="btn" id="viewKt" target="_blank">View in KT ↗</a>
+  </div>
+  <div id="error" class="error"></div>
+  <div id="streams"></div>
+</main>
+
+<template id="streamTpl">
+  <section class="card stream">
+    <div class="stream-head">
+      <span class="title"></span>
+      <span class="meta muted"></span>
+      <span class="spacer" style="flex:1"></span>
+      <span class="actions"></span>
+    </div>
+    <div class="content"></div>
+  </section>
+</template>
+
+<script src="/static/common.js"></script>
+<script>
+const campaignId = +location.pathname.split("/").pop();
+const $ = (id) => document.getElementById(id);
+
+// sid -> {stream, original: [...офферы из KT], draft: [...черновик], error, saving, editing}
+const state = {};
+let campaign = null;
+
+const clone = (x) => JSON.parse(JSON.stringify(x));
+const keyOf = (offers) => JSON.stringify(offers.map((o) => [o.offer_id, o.share, o.pinned, o.removed]));
+const isDirty = (s) => keyOf(s.draft) !== keyOf(s.original);
+
+async function load() {
+  $("error").textContent = "";
+  $("fetch").disabled = true;
+  try {
+    const dirty = Object.values(state).some(isDirty);
+    if (dirty && !confirm("Есть неотправленные изменения. Перезагрузить потоки из Keitaro и потерять их?")) return;
+    const data = await api("GET", `/api/campaigns/${campaignId}/streams`);
+    campaign = data.campaign;
+    $("title").textContent = campaign.name;
+    $("crumb").textContent = campaign.name;
+    document.title = `${campaign.name} · Keitaro wrapper`;
+    $("viewKt").href = data.admin_url;
+    for (const k of Object.keys(state)) delete state[k];
+    for (const st of data.streams) state[st.id] = { stream: st, original: clone(st.offers), draft: clone(st.offers), error: "" };
+    render();
+  } catch (e) {
+    $("error").textContent = e.message;
+  } finally {
+    $("fetch").disabled = false;
+  }
+}
+
+function render() {
+  const root = $("streams");
+  root.innerHTML = "";
+  const list = Object.values(state).sort((a, b) => (a.stream.position ?? 0) - (b.stream.position ?? 0));
+  if (!list.length) root.innerHTML = '<div class="card muted">В кампании нет потоков</div>';
+  for (const s of list) root.appendChild(renderStream(s));
+}
+
+function filterText(f) {
+  const what = { country: "Страна", city: "Город", region: "Регион" }[f.name] || f.name;
+  const mode = f.mode === "accept" ? "принимать" : "отклонять";
+  const val = Array.isArray(f.payload) ? f.payload.join(", ") : JSON.stringify(f.payload);
+  return `${what}: ${mode} <b>${esc(val)}</b>`;
+}
+
+function renderStream(s) {
+  const st = s.stream;
+  const node = document.getElementById("streamTpl").content.firstElementChild.cloneNode(true);
+  const dirty = st.is_offer_stream && isDirty(s);
+  node.classList.toggle("pending", dirty);
+  node.querySelector(".title").textContent = `Stream: ${st.name} (#${st.position ?? "?"})`;
+  node.querySelector(".meta").textContent = `id ${st.id} · ${st.type || ""} · ${st.schema || ""}${st.state !== "active" ? " · " + st.state : ""}`;
+  const content = node.querySelector(".content");
+
+  if (!st.is_offer_stream) {
+    const filters = st.filters.length ? st.filters.map(filterText).join("<br>") : '<span class="muted">без фильтров</span>';
+    const action = st.action_payload ? `Редирект (${esc(st.action_type)}) → <a href="${esc(st.action_payload)}" target="_blank">${esc(st.action_payload)}</a>` : esc(st.action_type || "");
+    content.innerHTML = `<div class="stream-body">${filters}<br>${action}</div>`;
+    return node;
+  }
+
+  if (dirty) {
+    const actions = node.querySelector(".actions");
+    actions.innerHTML = `<button class="blue" data-act="push" ${s.saving ? "disabled" : ""}>⇪ Push to KT</button> <button data-act="cancel">✕ Cancel</button>`;
+    actions.querySelector('[data-act="push"]').onclick = () => push(s);
+    actions.querySelector('[data-act="cancel"]').onclick = () => { s.draft = clone(s.original); s.error = ""; render(); };
+  }
+
+  const total = s.draft.filter((o) => !o.removed).reduce((a, o) => a + o.share, 0);
+  const rows = s.draft.map((o, i) => {
+    const shareCell = s.editing === o.offer_id
+      ? `<input class="share-input" type="number" min="0" max="100" value="${o.share}" data-i="${i}">`
+      : `<button class="share-btn" data-act="edit" data-i="${i}" ${o.removed ? "disabled" : ""} title="Задать долю вручную (закрепит её)">${o.share}%</button>`;
+    return `
+      <tr class="${o.removed ? "removed" : ""}">
+        <td><span class="offer-name">${esc(o.name)}</span>${o.removed ? ' <span class="muted">(removed)</span>' : ""}</td>
+        <td class="num">${shareCell}
+          <button class="pin ${o.pinned ? "on" : ""}" data-act="pin" data-i="${i}" ${o.removed ? "disabled" : ""}
+            title="${o.pinned ? "Доля закреплена — нажмите, чтобы открепить" : "Закрепить долю"}">📌</button></td>
+        <td class="num">${o.removed
+          ? `<button data-act="back" data-i="${i}">↺ Bring back</button>`
+          : `<button data-act="remove" data-i="${i}">🗑 Remove</button>`}</td>
+      </tr>`;
+  }).join("");
+
+  content.innerHTML = `
+    <table>
+      <thead><tr><th>Оффер</th><th class="num" style="width:140px">Share</th><th class="num" style="width:150px">Actions</th></tr></thead>
+      <tbody>${rows || '<tr><td colspan="3" class="muted">Офферов нет</td></tr>'}</tbody>
+    </table>
+    <div class="total ${total === 100 ? "muted" : "bad"}">Сумма активных долей: ${total}%</div>
+    ${s.error ? `<div class="error" style="padding:0 16px 8px">${esc(s.error)}</div>` : ""}
+    <div class="add-row"><input class="add-input" placeholder="Добавить оффер: id или название"><button data-act="add">Add</button></div>`;
+
+  content.querySelectorAll("[data-act]").forEach((b) => (b.onclick = () => act(s, b.dataset.act, +b.dataset.i)));
+  const shareInput = content.querySelector(".share-input");
+  if (shareInput) {
+    // узел ещё не в документе — фокусируем после вставки
+    setTimeout(() => { shareInput.focus(); shareInput.select(); });
+    const commit = () => setShare(s, +shareInput.dataset.i, shareInput.value);
+    shareInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") commit();
+      if (e.key === "Escape") { s.editing = null; render(); }
+    });
+    shareInput.addEventListener("blur", commit);
+  }
+  const ac = offerAutocomplete(content.querySelector(".add-input"), (o) => addOffer(s, o));
+  s._ac = ac;
+  return node;
+}
+
+async function act(s, action, i) {
+  const o = s.draft[i];
+  if (action === "remove") { o.removed = true; o.pinned = false; }
+  else if (action === "back") { o.removed = false; o.share = 0; }
+  else if (action === "pin") { o.pinned = !o.pinned; }
+  else if (action === "edit") { s.editing = o.offer_id; render(); return; }
+  else if (action === "add") {
+    const picked = s._ac && s._ac.get();
+    if (!picked) { s.error = "Выберите оффер из списка"; render(); return; }
+    return addOffer(s, picked);
+  }
+  await rebalance(s);
+}
+
+async function addOffer(s, offer) {
+  const existing = s.draft.find((o) => o.offer_id === offer.id);
+  if (existing && !existing.removed) { s.error = `Оффер ${offer.id} уже есть в потоке`; render(); return; }
+  if (existing) { existing.removed = false; existing.share = 0; }
+  else s.draft.push({ offer_id: offer.id, name: offer.name, country: offer.country, share: 0, pinned: false, removed: false });
+  await rebalance(s);
+}
+
+async function setShare(s, i, value) {
+  if (s.editing == null) return; // уже применили (Enter, потом blur)
+  s.editing = null;
+  const v = Math.round(Number(value));
+  if (!Number.isFinite(v) || v < 0 || v > 100) { s.error = "Доля должна быть числом от 0 до 100"; render(); return; }
+  s.draft[i].share = v;
+  s.draft[i].pinned = true;
+  await rebalance(s);
+}
+
+// Доли считает бэкенд (один алгоритм и для превью, и для записи в KT).
+async function rebalance(s) {
+  const prev = clone(s.draft);
+  try {
+    const res = await api("POST", "/api/shares/rebalance", { offers: s.draft });
+    res.forEach((r, i) => Object.assign(s.draft[i], r));
+    s.error = "";
+  } catch (e) {
+    s.draft = prev;
+    s.error = e.message;
+  }
+  render();
+}
+
+async function push(s) {
+  s.saving = true;
+  s.error = "";
+  render();
+  try {
+    const st = await api("PUT", `/api/streams/${s.stream.id}/offers`, { offers: s.draft });
+    s.stream = st;
+    s.original = clone(st.offers);
+    s.draft = clone(st.offers);
+  } catch (e) {
+    s.error = e.message;
+  } finally {
+    s.saving = false;
+    render();
+  }
+}
+
+window.addEventListener("beforeunload", (e) => {
+  if (Object.values(state).some((s) => s.stream.is_offer_stream && isDirty(s))) e.preventDefault();
+});
+$("fetch").onclick = load;
+load();
+</script>
+</body>
+</html>

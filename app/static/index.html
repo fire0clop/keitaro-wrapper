@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Кампании · Keitaro wrapper</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <span class="brand">Keitaro wrapper</span>
+  <a href="/" class="active">Кампании</a>
+  <a href="/docs">API</a>
+</header>
+<main>
+  <section class="card">
+    <h2>Новая кампания</h2>
+    <form id="create" class="grid" autocomplete="off">
+      <label for="name">Название</label>
+      <div class="prefixed"><span id="prefix"></span><input id="name" required placeholder="campaign1"></div>
+
+      <label for="geo">Гео</label>
+      <div>
+        <input id="geo" required placeholder="MX, AU, RO">
+        <div class="hint">Двухбуквенные коды стран через запятую — этот трафик уйдёт на Google</div>
+      </div>
+
+      <label for="offer">Оффер</label>
+      <div><input id="offer" required placeholder="Начните вводить id или название"></div>
+
+      <label for="domain">Домен</label>
+      <select id="domain"></select>
+
+      <label for="group">Группа</label>
+      <select id="group"></select>
+
+      <label for="source">Источник</label>
+      <select id="source"></select>
+
+      <span></span>
+      <div><button class="primary" type="submit" id="createBtn">Создать</button></div>
+    </form>
+    <div id="createError" class="error"></div>
+    <div id="createOk"></div>
+  </section>
+
+  <section class="card">
+    <div class="toolbar">
+      <h2 style="margin:0">Кампании в Keitaro</h2>
+      <span class="spacer"></span>
+      <input id="filter" placeholder="Фильтр по названию" style="max-width:240px">
+      <button id="reload">Обновить</button>
+    </div>
+    <table>
+      <thead><tr><th>ID</th><th>Название</th><th>Гео</th><th>Группа</th><th>Обновлена</th><th></th></tr></thead>
+      <tbody id="campaigns"><tr><td colspan="6" class="muted">Загрузка…</td></tr></tbody>
+    </table>
+    <div id="listError" class="error"></div>
+  </section>
+</main>
+
+<script src="/static/common.js"></script>
+<script>
+const $ = (id) => document.getElementById(id);
+let campaigns = [];
+const offerAc = offerAutocomplete($("offer"));
+
+function fillSelect(sel, items, def) {
+  sel.innerHTML = items.map((i) => `<option value="${i.id}" ${i.id === def ? "selected" : ""}>${esc(i.name)} (id ${i.id})</option>`).join("");
+}
+
+async function loadConfig() {
+  try {
+    const cfg = await api("GET", "/api/config");
+    $("prefix").textContent = cfg.prefix;
+    fillSelect($("domain"), cfg.domains, cfg.defaults.domain_id);
+    fillSelect($("group"), cfg.groups, cfg.defaults.group_id);
+    fillSelect($("source"), cfg.traffic_sources, cfg.defaults.traffic_source_id);
+  } catch (e) {
+    $("createError").textContent = "Не удалось загрузить справочники: " + e.message;
+  }
+}
+
+function renderCampaigns() {
+  const q = $("filter").value.trim().toLowerCase();
+  const rows = campaigns.filter((c) => !q || c.name.toLowerCase().includes(q));
+  $("campaigns").innerHTML = rows.length
+    ? rows.map((c) => `
+      <tr>
+        <td>${c.id}</td>
+        <td><a href="/campaigns/${c.id}">${esc(c.name)}</a>${c.state !== "active" ? ` <span class="tag">${esc(c.state)}</span>` : ""}</td>
+        <td>${(c.geo || []).map((g) => `<span class="tag">${esc(g)}</span>`).join("") || '<span class="muted">—</span>'}</td>
+        <td>${esc(c.group || "")}</td>
+        <td class="muted">${esc(c.updated_at || "")}</td>
+        <td class="num"><a class="btn" href="/campaigns/${c.id}">Офферы</a> <a class="btn" href="${c.admin_url}" target="_blank">В KT ↗</a></td>
+      </tr>`).join("")
+    : '<tr><td colspan="6" class="muted">Кампаний нет</td></tr>';
+}
+
+async function loadCampaigns() {
+  $("listError").textContent = "";
+  try {
+    campaigns = await api("GET", "/api/campaigns");
+    renderCampaigns();
+  } catch (e) {
+    $("listError").textContent = e.message;
+  }
+}
+
+$("create").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  $("createError").textContent = "";
+  $("createOk").innerHTML = "";
+  const offer = offerAc.get();
+  if (!offer) {
+    $("createError").textContent = "Выберите оффер из списка";
+    return;
+  }
+  $("createBtn").disabled = true;
+  try {
+    const c = await api("POST", "/api/campaigns", {
+      name: $("name").value,
+      geo: $("geo").value,
+      offer_id: offer.id,
+      domain_id: +$("domain").value,
+      group_id: +$("group").value,
+      traffic_source_id: +$("source").value,
+    });
+    $("createOk").innerHTML = `<div class="success">Кампания <b>${esc(c.name)}</b> (id ${c.id}) создана: поток «${c.geo.join(", ")} → Google» и поток с оффером ${offer.id}.
+      <a href="/campaigns/${c.id}">Открыть редактор</a> · <a href="${c.admin_url}" target="_blank">Открыть в Keitaro ↗</a></div>`;
+    $("name").value = "";
+    $("geo").value = "";
+    offerAc.clear();
+    loadCampaigns();
+  } catch (e) {
+    $("createError").textContent = e.message;
+  } finally {
+    $("createBtn").disabled = false;
+  }
+});
+
+$("filter").addEventListener("input", renderCampaigns);
+$("reload").addEventListener("click", loadCampaigns);
+loadConfig();
+loadCampaigns();
+</script>
+</body>
+</html>
